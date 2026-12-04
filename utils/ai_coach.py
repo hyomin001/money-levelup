@@ -9,6 +9,8 @@ import streamlit as st
 from google import genai
 from google.genai import types
 
+from utils.database import get_secret
+
 try:
     _PT = ZoneInfo("America/Los_Angeles")   # Gemini 무료 할당량은 태평양시간 자정 기준으로 리셋된다
     _KST = ZoneInfo("Asia/Seoul")
@@ -107,7 +109,7 @@ _RETRY_OPTIONS = types.HttpRetryOptions(
 
 @st.cache_resource
 def _client():
-    api_key = st.secrets.get("GEMINI_API_KEY", None)
+    api_key = get_secret("GEMINI_API_KEY", None)
     if not api_key:
         return None
     return genai.Client(

@@ -1,5 +1,7 @@
 # app.py — 머니레벨업: 사회초년생을 위한 AI 금융 코칭 모의투자 앱
+import hashlib
 import html
+import json
 import time
 from datetime import date, datetime
 
@@ -34,7 +36,10 @@ from utils.core import (
     get_crisis_path, reset_crisis_path, simulate_crisis_decisions, record_crisis_result,
     check_risk_lab_badges,
     spending_persona, estimate_retirement,
-    verify_pin,
+    verify_pin, now_ts, today_kst, kst_datetime, month_key, month_start_ts,
+    add_expense, filter_transactions, summarize_transactions, available_months,
+    month_range_ts, monthly_expense_series, set_monthly_budget, monthly_budget_status,
+    recent_expense_presets, transactions_to_csv,
 )
 from utils.ai_coach import get_financial_diagnosis, get_risk_profile, get_full_report, chat_with_coach, get_quota_status, ai_configured
 from utils.database import db_available
@@ -48,14 +53,36 @@ CRISIS_BY_ID = {c["id"]: c for c in CRISIS_SCENARIOS}
 CRISIS_CHOICE_BY_ID = {c["id"]: c for c in CRISIS_DECISION_CHOICES}
 
 
-def _persist(user):
-    """현재 유저 데이터를 DB에 저장하고, 저장 성공 여부와 시각을 세션에 기록한다 (사이드바 상태 표시용)."""
+def _persist(user, force: bool = False):
+    """현재 유저 데이터를 DB에 저장하고, 저장 성공 여부와 시각을 세션에 기록한다 (사이드바 상태 표시용).
+
+    화면은 10초마다 자동 새로고침되기 때문에, 매 실행마다 문서를 통째로 다시 쓰면
+    (1) 쓰기 횟수가 불필요하게 늘고 (2) 무료 Atlas 같은 환경에서 연결을 잡아먹는다.
+    그래서 마지막으로 저장한 내용과 같으면 건너뛴다."""
     profile = st.session_state.get("profile")
     if not profile:
+        return
+    payload = json.dumps(user, sort_keys=True, default=str)
+    fingerprint = hashlib.sha1(payload.encode("utf-8")).hexdigest()
+    if not force and fingerprint == st.session_state.get("_last_saved_fingerprint"):
         return
     ok = save_user(profile["uid"], user)
     st.session_state["_last_save_ok"] = ok
     st.session_state["_last_save_ts"] = time.time()
+    if ok:
+        st.session_state["_last_saved_fingerprint"] = fingerprint
+
+
+def flash(message: str, icon: str = "✅"):
+    """다음 실행에서 토스트로 보여줄 메시지를 예약한다.
+    st.success()를 띄운 직후 st.rerun()하면 메시지가 화면에 그려지기 전에 사라지기 때문에
+    (기존 코드의 공통 버그) 이런 방식으로 다음 실행에 전달한다."""
+    st.session_state.setdefault("_flash_queue", []).append((str(message), icon))
+
+
+def render_flash():
+    for message, icon in st.session_state.pop("_flash_queue", []):
+        st.toast(message, icon=icon)
 
 
 def relative_time(ts):
@@ -66,7 +93,7 @@ def relative_time(ts):
         return f"{int(diff // 60)}분 전"
     if diff < 86400:
         return f"{int(diff // 3600)}시간 전"
-    return time.strftime("%m/%d", time.localtime(ts))
+    return kst_datetime(ts).strftime("%m/%d")
 
 
 def _format_remaining(reset_at) -> str:
@@ -126,6 +153,8 @@ CSS = """
     --ink-faint: #8B95A1; --line: #E5E8EB; --brand: #3182F6; --brand-deep: #1B64DA; --brand-soft: #E8F3FF;
     --gold: #F5A524; --gold-soft: #FFF4E0; --coral: #F04452; --coral-soft: #FFEEF0;
     --navy: #364FC7; --navy-soft: #EEF1FF;
+    --ml-font: 'Noto Sans KR', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic',
+               'Nanum Gothic', 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
 }
 
 .stApp { background: var(--paper); }
@@ -566,162 +595,39 @@ div[data-testid="stVerticalBlockBorderWrapper"] > div[data-testid="stVerticalBlo
     box-shadow: 0 1px 2px rgba(25,31,40,0.04);
 }
 
-/* 사이드바가 접혔을 때 뜨는 '>>' 버튼 꾸미기는 CSS만으로는 신뢰성이 낮아서
-   inject_my_page_button() 함수의 JS(components.html)에서 처리합니다. */
+/* 사이드바 토글(>>)은 Streamlit 기본 기능을 그대로 쓴다.
+   (예전에는 JS로 이 버튼을 가짜 '내 정보 보기' 버튼으로 바꿨는데, 배포 환경에 따라
+    상단 툴바의 Share 버튼을 낙아채 라벨을 바꿔놓는 버그가 있어 제거했다.) */
+
+/* ══════════ 폰트 폴백 ══════════
+   Google Fonts(Noto Sans KR)를 못 불러오면 기본 글꼴이 명조계열로 떨어져 화면이 깨져 보였다.
+   시스템 한글 폰트를 반드시 뒤에 붙여 어떤 환경에서나 본문기가 나오도록 한다. */
+html, body, .stApp, .stMarkdown, .stMarkdown p, .stMarkdown li, p, span, div, label, li,
+button, input, textarea, select, [data-testid="stText"], [data-testid="stMetricValue"] {
+    font-family: var(--ml-font) !important;
+}
+h1, h2, h3, h4, .ml-hero h1, .db-greet .db-hello { font-family: var(--ml-font) !important; }
+
+/* ══════════ 모의투자 종목 카드 (container(key=...) 기반) ══════════ */
+[class*="st-key-acard_"] button {
+    white-space: pre-line !important; text-align: left !important; line-height: 1.45 !important;
+    min-height: 84px !important; padding: 10px 12px !important; font-size: 0.84rem !important;
+    font-weight: 500 !important;
+}
+[class*="st-key-acard_"] button p { white-space: pre-line !important; font-size: 0.84rem !important; }
+[class*="st-key-acard_"] button[kind="primary"] { color: #fff !important; }
+
+/* ══════════ 사이드바 프로필 ══════════ */
+.side-profile { background: var(--brand-soft); border: 1px solid var(--brand-soft); border-radius: 14px;
+    padding: 12px 14px; margin-bottom: 10px; }
+.side-profile .sp-name { font-weight: 800; color: var(--brand-deep); font-size: 1.02rem; }
+.side-profile .sp-sub { font-size: 0.72rem; color: var(--ink-soft); margin-top: 3px; }
 </style>
 """
 
 
-def inject_my_page_button():
-    """사이드바가 접혔을 때 화면에 뜨는 기본 '>>' 버튼을
-    눈에 띄는 검정 알약(pill) 모양 '👤 내 정보 보기' 버튼으로 바꿔줍니다.
-
-    CSS만으로는 Streamlit 버전에 따라 실제 DOM 구조(아이콘이 span인지 svg인지,
-    testid 이름 등)가 달라서 안 먹히는 경우가 많았기 때문에,
-    components.html 안의 JS가 실제 부모 문서(window.parent.document)를 직접
-    찾아가서 스타일을 입히고, 0.5초마다 반복 실행해서 화면이 다시 그려져도
-    (사이드바 접기/펼치기, st.rerun 등) 계속 버튼이 유지되도록 합니다.
-    """
-    components.html(
-        """
-        <script>
-        (function () {
-            function isVisible(el) {
-                if (!el || !el.isConnected) return false;
-                if (el.offsetParent === null) return false;
-                const rect = el.getBoundingClientRect();
-                if (rect.width <= 0 || rect.height <= 0) return false;
-                const style = el.ownerDocument.defaultView.getComputedStyle(el);
-                if (style.display === 'none' || style.visibility === 'hidden') return false;
-                return true;
-            }
-
-            function findControl(doc) {
-                // 0) devtools로 직접 확인한 최신 Streamlit의 실제 testid
-                //    (반응형 레이아웃 때문에 같은 testid를 가진, 화면에 안 보이는
-                //     복제 요소가 있을 수 있어서 실제로 화면에 보이는 것만 사용)
-                const candidates0 = doc.querySelectorAll('[data-testid="stExpandSidebarButton"]');
-                for (let i = 0; i < candidates0.length; i++) {
-                    if (isVisible(candidates0[i])) return candidates0[i];
-                }
-
-                // 1) 예전 버전들이 쓰던 이름들 (하위 호환)
-                const legacySelectors = ['[data-testid="collapsedControl"]', '[data-testid="stSidebarCollapsedControl"]'];
-                for (const sel of legacySelectors) {
-                    const els = doc.querySelectorAll(sel);
-                    for (let i = 0; i < els.length; i++) {
-                        if (isVisible(els[i])) return els[i];
-                    }
-                }
-
-                // 2) aria-label / title에 sidebar 관련 텍스트가 있으면 그걸로
-                const labelSelectors = ['[aria-label*="sidebar" i]', '[title*="sidebar" i]', 'button[aria-label*="expand" i]'];
-                for (const sel of labelSelectors) {
-                    const els = doc.querySelectorAll(sel);
-                    for (let i = 0; i < els.length; i++) {
-                        if (isVisible(els[i])) return els[i];
-                    }
-                }
-
-                // 3) 최후 수단: 헤더 툴바(stToolbar) 안에서 화면에 보이는 첫 버튼
-                const toolbar = doc.querySelector('[data-testid="stToolbar"]');
-                if (toolbar) {
-                    const btns = toolbar.querySelectorAll('button');
-                    for (let i = 0; i < btns.length; i++) {
-                        if (isVisible(btns[i])) return btns[i];
-                    }
-                }
-                return null;
-            }
-
-            function resetPrevious(doc, keepControl) {
-                // 예전에 우리가 꾸며놨던 버튼 중, 지금 선택된 control이 아닌 것들은
-                // 원상복구 (혹시 남아있는 중복/잘못 잡힌 버튼 정리)
-                const labels = doc.querySelectorAll('.mypage-btn-label');
-                labels.forEach(function (label) {
-                    const el = label.parentElement;
-                    if (!el || el === keepControl) return;
-                    label.remove();
-                    ['background', 'border-radius', 'padding', 'height', 'min-width',
-                     'width', 'display', 'align-items', 'justify-content',
-                     'box-shadow', 'animation', 'z-index'].forEach(function (prop) {
-                        el.style.removeProperty(prop);
-                    });
-                    el.querySelectorAll('svg, span, img').forEach(function (icon) {
-                        icon.style.removeProperty('opacity');
-                        icon.style.removeProperty('width');
-                        icon.style.removeProperty('min-width');
-                        icon.style.removeProperty('margin');
-                    });
-                });
-            }
-
-            function enhance() {
-                const doc = window.parent.document;
-                const control = findControl(doc);
-                resetPrevious(doc, control);
-                if (!control) return;
-
-                // 기존 아이콘(svg/span/이미지)은 자리만 차지하지 않게 숨김
-                const icons = control.querySelectorAll('svg, span, img');
-                icons.forEach(function (el) {
-                    if (el.classList.contains('mypage-btn-label')) return;
-                    el.style.opacity = '0';
-                    el.style.width = '0';
-                    el.style.minWidth = '0';
-                    el.style.margin = '0';
-                });
-
-                control.style.background = '#191F28';
-                control.style.borderRadius = '999px';
-                control.style.padding = '0 16px';
-                control.style.height = '38px';
-                control.style.minWidth = '128px';
-                control.style.width = 'auto';
-                control.style.display = 'flex';
-                control.style.alignItems = 'center';
-                control.style.justifyContent = 'center';
-                control.style.boxShadow = '0 3px 10px rgba(25,31,40,0.28)';
-                control.style.animation = 'mypageBtnPulse 1.8s ease-in-out infinite';
-                control.style.zIndex = '999999';
-
-                if (!control.querySelector('.mypage-btn-label')) {
-                    const label = doc.createElement('span');
-                    label.className = 'mypage-btn-label';
-                    label.innerText = '👤 내 정보 보기';
-                    label.style.color = '#fff';
-                    label.style.fontWeight = '700';
-                    label.style.fontSize = '13px';
-                    label.style.fontFamily = "'Noto Sans KR', sans-serif";
-                    label.style.whiteSpace = 'nowrap';
-                    label.style.pointerEvents = 'none';
-                    label.style.opacity = '1';
-                    label.style.width = 'auto';
-                    control.appendChild(label);
-                }
-
-                if (!doc.getElementById('mypage-btn-pulse-style')) {
-                    const style = doc.createElement('style');
-                    style.id = 'mypage-btn-pulse-style';
-                    style.innerHTML = [
-                        '@keyframes mypageBtnPulse {',
-                        '  0%, 100% { box-shadow: 0 3px 10px rgba(25,31,40,0.28); }',
-                        '  50% { box-shadow: 0 3px 18px rgba(25,31,40,0.55), 0 0 0 6px rgba(25,31,40,0.10); }',
-                        '}'
-                    ].join('\\n');
-                    doc.head.appendChild(style);
-                }
-            }
-            enhance();
-            setInterval(enhance, 500);
-        })();
-        </script>
-        """,
-        height=0,
-        width=0,
-    )
-
-
+# (제거됨) 사이드바 토글을 가짜 '내 정보 보기' 버튼으로 꾸미던 JS 데코레이션 — 배포 환경의
+# 실제 DOM이 달라지면서 상단 툴바의 Share 버튼을 낙아채 라벨을 바꿔놓는 버그가 있어 제거했다.
 def price_chart(asset_id, market):
     hist = market["history"].get(asset_id, [])
     if len(hist) < 2:
@@ -942,9 +848,12 @@ def render_dashboard(user, market, display_name: str = "회원"):
     mock_val = mock_total_value(user, market)
     invest_val = mock_portfolio_value(user, market)
 
-    month_start = time.mktime(time.strptime(time.strftime("%Y-%m-01"), "%Y-%m-%d"))
-    month_expense = sum(t["amount"] for t in user["tx_log"]
-                         if t.get("kind") == "expense" and t.get("ts", 0) >= month_start)
+    # '이번 달'은 한국시간 기준 달력 1일부터 (서버가 UTC라 9시간씩 어긋나던 문제 수정)
+    m_start = month_start_ts()
+    month_summary = summarize_transactions(
+        filter_transactions(user.get("tx_log", []), kind="expense", start_ts=m_start))
+    month_expense = month_summary["expense_total"]
+    budget = monthly_budget_status(user)
     fh = financial_health_score(user, market)
     level, pct, next_ceil = xp_progress(user["xp"])
 
@@ -973,9 +882,9 @@ def render_dashboard(user, market, display_name: str = "회원"):
 
     st.markdown(f"""<div class="stat-grid stat-grid-2">
         <div class="stat-box">
-            <div class="stat-label">이번 달 지출</div>
+            <div class="stat-label">이번 달 지출 <span class="tag-real">{today_kst().month}월 1일부터</span></div>
             <div class="stat-value">{format_korean_money(month_expense)}</div>
-            <div class="stat-foot">가계부 탭에서 자세히 보기</div>
+            <div class="stat-foot">기록 {month_summary['expense_count']}건 · 하루 평균 {format_korean_money(round(month_summary['avg_expense_per_day']))} · 가계부 탭에서 자세히</div>
         </div>
         <div class="stat-box">
             <div class="stat-label">재무 건강 점수</div>
@@ -983,6 +892,31 @@ def render_dashboard(user, market, display_name: str = "회원"):
             <div class="stat-foot">{fh['comment']}</div>
         </div>
         </div>""", unsafe_allow_html=True)
+
+    # ── 💳 이번 달 예산 (남은 금액·하루 허용액) ──
+    with st.container(border=True):
+        st.markdown('<div class="card-head">💳 이번 달 예산</div>', unsafe_allow_html=True)
+        if budget["configured"]:
+            pct_b = min(1.0, budget["pct"])
+            bar_color = "#3182F6" if budget["pct"] < 0.8 else ("#F5A524" if budget["pct"] < 1.0 else "#F04452")
+            state = ("✅ 예산 안에서 잘 쓰고 있어요" if budget["pct"] < 0.8
+                     else ("⚠️ 예산의 80%를 넘었어요" if budget["pct"] <= 1.0 else "🔴 예산을 넘었어요"))
+            st.markdown(f"""<div style="margin:2px 0 10px 0;">
+                <div style="display:flex;justify-content:space-between;font-size:0.85rem;color:#4E5968;">
+                    <span>{state}</span><span><b>{format_korean_money(budget['spent'])}</b> / {format_korean_money(budget['budget'])}</span></div>
+                <div style="height:12px;background:#F2F4F6;border-radius:999px;margin-top:6px;overflow:hidden;">
+                    <div style="width:{pct_b*100:.1f}%;height:100%;background:{bar_color};border-radius:999px;"></div></div>
+                </div>""", unsafe_allow_html=True)
+            b1, b2, b3 = st.columns(3)
+            b1.metric("남은 예산", format_korean_money(budget["remaining"]))
+            b2.metric("오늘부터 하루", format_korean_money(round(budget["daily_allowance"])),
+                      help=f"남은 {budget['days_left']}일 동안 쓸 수 있는 하루 금액")
+            b3.metric("오늘까지 권장 지출", format_korean_money(round(budget["expected_by_today"])),
+                      delta=f"{format_korean_money(round(budget['spent'] - budget['expected_by_today']))} 차이",
+                      delta_color="inverse")
+        else:
+            st.caption("예산을 정해두면 남은 금액과 '오늘부터 하루 얼마까지' 쓸 수 있는지를 알려드려요. "
+                       "가계부 탭에서 이번 달 예산을 설정해보세요.")
 
     # ── 자산 배분: 실제 자산 vs 모의투자 (도넛도 분리) ──
     col_pie1, col_pie2 = st.columns([1, 1])
@@ -1038,7 +972,7 @@ def render_dashboard(user, market, display_name: str = "회원"):
         nw_fig = net_worth_chart(user)
         if nw_fig:
             st.plotly_chart(nw_fig, use_container_width=True, config={"displayModeBar": False})
-            st.caption("빨강=실제 자금 · 파랑 점선=모의투자 (세션 내 기록 기준)")
+            st.caption("파랑 실선 = 실제 자금 · 남색 점선 = 모의투자 (5분 간격으로 기록돼요)")
         else:
             st.caption("기록이 쌓이면 순자산 추이를 보여드려요.")
 
@@ -1064,7 +998,7 @@ def render_dashboard(user, market, display_name: str = "회원"):
         else:
             st.caption("아직 기록이 없어요. '가계부' 탭에서 첫 지출을 기록해보세요.")
 
-    tip = TIPS[int(time.strftime("%j")) % len(TIPS)]
+    tip = TIPS[int(today_kst().strftime("%j")) % len(TIPS)]
     st.info(tip)
 
     # ── 획득 뱃지 스트립 ──
@@ -1116,26 +1050,28 @@ def render_invest(user, market):
 
     cols = st.columns(4)
     for i, a in enumerate(ASSET_CONFIG):
+        aid = a["id"]
+        price = market["prices"][aid]
+        hist = market["history"].get(aid, [price])
+        chg = (price - hist[0]) / hist[0] * 100 if hist[0] else 0
+        arrow = "▲" if chg >= 0 else "▼"
+        active = st.session_state.invest_selected_asset == aid
         with cols[i % 4]:
-            price = market["prices"][a["id"]]
-            hist = market["history"].get(a["id"], [price])
-            chg = (price - hist[0]) / hist[0] * 100 if hist[0] else 0
-            cls = "up" if chg >= 0 else "down"
-            arrow = "▲" if chg >= 0 else "▼"
-            active = st.session_state.invest_selected_asset == a["id"]
-            st.markdown(f'<div class="asset-card-btn {"selected" if active else ""}">', unsafe_allow_html=True)
-            clicked = st.button(
-                f"{a['icon']} {a['name']}\n{format_korean_money(price)}\n{arrow} {chg:+.2f}%",
-                key=f"asset_card_{a['id']}", use_container_width=True,
-            )
-            st.markdown('</div>', unsafe_allow_html=True)
-            if clicked:
-                st.session_state.invest_selected_asset = a["id"]
-                st.rerun()
+            # 예전에는 <div class="asset-card-btn">를 따로 열고 닫아 Streamlit 버튼을 감싸려 했지만,
+            # st.markdown은 각자 별도 블록으로 렌더링돼서 감싸지 못했다(선택 표시/카드 스타일이 안 먹던 원인).
+            # container(key=...)로 진짜 부모를 만들어 CSS를 적용하고, 선택 상태는 primary 버튼으로 구분한다.
+            with st.container(key=f"acard_{aid}"):
+                label = f"{a['icon']} {a['name']}\n{format_korean_money(price)}\n{arrow} {chg:+.2f}%"
+                if st.button(label, key=f"asset_card_{aid}", use_container_width=True,
+                             type="primary" if active else "secondary"):
+                    st.session_state.invest_selected_asset = aid
+                    st.rerun()
+    st.caption("▲▼는 이번 접속(세션) 시작 시세 대비 변동률입니다.")
 
     st.divider()
     _asset_ids = [a["id"] for a in ASSET_CONFIG]
-    _default_idx = _asset_ids.index(st.session_state.invest_selected_asset)
+    _default_idx = _asset_ids.index(st.session_state.invest_selected_asset) \
+        if st.session_state.invest_selected_asset in _asset_ids else 0
     asset_id = st.selectbox("🔎 종목 선택", _asset_ids, index=_default_idx,
                              format_func=lambda x: f"{ASSET_BY_ID[x]['icon']} {ASSET_BY_ID[x]['name']} ({ASSET_BY_ID[x]['type']})")
     if asset_id != st.session_state.invest_selected_asset:
@@ -1152,7 +1088,7 @@ def render_invest(user, market):
         if related:
             for n in related:
                 st.markdown(f"""<div class="news-item">
-                    <div class="n-time">{time.strftime('%H:%M', time.localtime(n['ts']))}</div>
+                    <div class="n-time">{kst_datetime(n['ts']).strftime('%H:%M')}</div>
                     <div class="n-text">{n['text']}</div></div>""", unsafe_allow_html=True)
         else:
             st.caption("최근 관련 뉴스가 없습니다.")
@@ -1161,13 +1097,19 @@ def render_invest(user, market):
         st.markdown("**📖 실시간 호가창**")
         render_orderbook(asset_id, market)
 
+    own_qty = user.get("portfolio", {}).get(asset_id, {}).get("qty", 0)
     with c_trade:
         st.markdown("**매수 / 매도**")
-        buy_qty = st.number_input("매수 수량", min_value=1, value=1, key="buy_qty")
-        if st.button("매수", type="primary", use_container_width=True):
+        affordable = int(user["mock_cash"] // price) if price > 0 else 0
+        buy_qty = st.number_input("매수 수량", min_value=1, value=1, step=1, key=f"buy_qty_{asset_id}")
+        st.caption(f"예상 금액 **{format_korean_money(buy_qty * price)}** · 지금 살 수 있는 최대 {affordable}주")
+        if st.button("매수", type="primary", use_container_width=True, key=f"buy_{asset_id}",
+                     disabled=affordable == 0):
             cost = buy_qty * price
-            if user["mock_cash"] < cost:
+            if affordable == 0:
                 st.error("모의투자 잔고가 부족합니다. (실제 자금과는 별개예요)")
+            elif buy_qty > affordable:
+                st.error(f"잔고가 부족해요 — 최대 {affordable}주까지 살 수 있어요.")
             else:
                 user["mock_cash"] -= cost
                 pos = user["portfolio"].get(asset_id, {"qty": 0, "avg_price": price})
@@ -1177,33 +1119,46 @@ def render_invest(user, market):
                 user["portfolio"][asset_id] = pos
                 log_tx(user, {"kind": "invest_buy", "asset": asset_id, "qty": buy_qty, "price": price})
                 _persist(user)
-                st.success(f"{buy_qty}주 매수 완료")
+                flash(f"{ASSET_BY_ID[asset_id]['name']} {buy_qty}주 매수 완료", "📈")
                 st.rerun()
 
-        own_qty = user["portfolio"].get(asset_id, {}).get("qty", 0)
-        sell_qty = st.number_input(f"매도 수량 (보유 {own_qty})", min_value=1, value=1, key="sell_qty")
-        if st.button("매도", use_container_width=True):
-            if own_qty < sell_qty:
-                st.error("보유 수량이 부족합니다.")
-            else:
+        if own_qty > 0:
+            sell_qty = st.number_input(f"매도 수량 (보유 {own_qty}주)", min_value=1, value=1, step=1,
+                                        key=f"sell_qty_{asset_id}")
+            sb1, sb2 = st.columns(2)
+
+            def _do_sell(qty: int):
                 avg_price = user["portfolio"][asset_id]["avg_price"]
-                pnl = (price - avg_price) * sell_qty
+                pnl = (price - avg_price) * qty
                 pnl_pct = (price / avg_price - 1) * 100 if avg_price else 0
-                user["mock_cash"] += sell_qty * price
-                user["portfolio"][asset_id]["qty"] -= sell_qty
+                user["mock_cash"] += qty * price
+                user["portfolio"][asset_id]["qty"] -= qty
                 if user["portfolio"][asset_id]["qty"] == 0:
                     del user["portfolio"][asset_id]
-                log_tx(user, {"kind": "invest_sell", "asset": asset_id, "qty": sell_qty, "price": price,
+                log_tx(user, {"kind": "invest_sell", "asset": asset_id, "qty": qty, "price": price,
                                "pnl": pnl, "pnl_pct": pnl_pct})
                 _persist(user)
-                st.success(f"{sell_qty}주 매도 완료 (손익 {format_korean_money(pnl)})")
+                icon = "💰" if pnl >= 0 else "📉"
+                flash(f"{qty}주 매도 완료 · 손익 {format_korean_money(pnl)} ({pnl_pct:+.1f}%)", icon)
                 st.rerun()
+
+            with sb1:
+                if st.button("매도", use_container_width=True, key=f"sell_{asset_id}"):
+                    if sell_qty > own_qty:
+                        st.error(f"보유 수량이 부족해요 (보유 {own_qty}주).")
+                    else:
+                        _do_sell(int(sell_qty))
+            with sb2:
+                if st.button("전량 매도", use_container_width=True, key=f"sell_all_{asset_id}"):
+                    _do_sell(int(own_qty))
+        else:
+            st.caption("이 종목은 아직 보유하고 있지 않아요.")
 
         st.divider()
         st.markdown("**🌍 전체 시장 뉴스**")
         for n in market.get("news", [])[:5]:
             st.markdown(f"""<div class="news-item">
-                <div class="n-time">{time.strftime('%H:%M', time.localtime(n['ts']))} · {ASSET_BY_ID.get(n['asset'],{}).get('name','')}</div>
+                <div class="n-time">{kst_datetime(n['ts']).strftime('%H:%M')} · {ASSET_BY_ID.get(n['asset'],{}).get('name','')}</div>
                 <div class="n-text">{n['text']}</div></div>""", unsafe_allow_html=True)
 
 
@@ -1244,16 +1199,68 @@ def render_no_spend_calendar(user):
     m3.metric("📅 이번 달 무지출", f"{cal['no_spend_this_month']}일")
 
 
+def render_budget_panel(user):
+    """이번 달 예산 설정 + 현황 (가계부 탭)."""
+    bud = monthly_budget_status(user)
+    with st.expander("💳 이번 달 예산 설정", expanded=not bud["configured"]):
+        st.caption("이번 달 쓸 수 있는 총액을 정하면, 남은 금액과 '오늘부터 하루 얼마까지' 쓸 수 있는지 계산해드려요.")
+        c1, c2 = st.columns([2, 1])
+        with c1:
+            new_budget = st.number_input("이번 달 예산(원, 0=사용 안 함)", min_value=0, step=10_000,
+                                          value=int(bud["budget"] or 0), key="budget_input")
+        with c2:
+            st.write("")
+            st.write("")
+            if st.button("예산 저장", use_container_width=True, key="budget_save"):
+                set_monthly_budget(user, new_budget)
+                _persist(user)
+                flash("이번 달 예산을 저장했어요" if new_budget else "예산 설정을 해제했어요", "💳")
+                st.rerun()
+
+    if not bud["configured"]:
+        return
+    st.markdown(f"**이번 달 지출 {format_korean_money(bud['spent'])} / 예산 {format_korean_money(bud['budget'])}**")
+    st.progress(min(1.0, bud["pct"]))
+    m1, m2, m3 = st.columns(3)
+    m1.metric("남은 예산", format_korean_money(bud["remaining"]))
+    m2.metric("하루 허용액", format_korean_money(round(bud["daily_allowance"])),
+              help=f"남은 {bud['days_left']}일 기준")
+    m3.metric("오늘까지 권장", format_korean_money(round(bud["expected_by_today"])),
+              delta=format_korean_money(round(bud["spent"] - bud["expected_by_today"])), delta_color="inverse")
+    if bud["over"]:
+        st.warning(f"이번 달 예산을 {format_korean_money(bud['spent'] - bud['budget'])} 넘었어요. 남은 기간은 지출을 한 번 더 점검해보세요.")
+
+
 def render_expense(user):
     bal = user.get("real_cash", 0)
     bal_color = "🟢" if bal >= 0 else "🔴"
     st.markdown(f"### 💰 실제 잔액: {bal_color} {format_korean_money(bal)}")
     if bal < 0:
-        st.caption("⚠️ 기록된 지출이 수입보다 많아요. 아래 '수입 추가'에서 채워 넣을 수 있어요.")
+        st.caption("⚠️ 기록된 지출이 수입보다 많아요. '수입 추가'로 채워 넣거나, 사이드바의 '지갑 잔액 직접 수정'으로 보정할 수 있어요. "
+                   "(가계부는 잔액을 막는 장부가 아니라 기록 장부라서 마이너스도 그대로 기록돼요)")
 
     tab_out, tab_in = st.tabs(["🧾 지출 기록", "💵 수입 추가"])
 
     with tab_out:
+        # ── ⚡ 빠른 입력: 최근에 쓴 지출을 한 번에 다시 기록 ──
+        presets = recent_expense_presets(user, n=3)
+        if presets:
+            st.caption("⚡ 최근에 기록한 지출이에요 — 누르면 바로 다시 기록돼요")
+            pcols = st.columns(len(presets))
+            for i, p in enumerate(presets):
+                with pcols[i]:
+                    plabel = f"{p['icon']} {format_korean_money(p['amount'])}\n{p['memo'][:12] or p['name']}"
+                    if st.button(plabel, key=f"quickadd_{i}_{p['category']}_{p['amount']}",
+                                 use_container_width=True):
+                        if p["amount"] >= IMPULSE_THRESHOLD:
+                            st.session_state["_impulse_draft"] = {
+                                "category": p["category"], "amount": p["amount"], "memo": p["memo"]}
+                        else:
+                            add_expense(user, p["category"], p["amount"], p["memo"])
+                            _persist(user)
+                            flash(f"{p['name']} {format_korean_money(p['amount'])} 기록 완료 · 잔액 {format_korean_money(user['real_cash'])}", "🧾")
+                        st.rerun()
+
         st.caption("카테고리를 톡 눌러서 골라주세요")
         if "exp_cat" not in st.session_state:
             st.session_state.exp_cat = EXPENSE_CATEGORIES[0]["id"]
@@ -1262,38 +1269,45 @@ def render_expense(user):
         for i, c in enumerate(EXPENSE_CATEGORIES):
             with cols[i]:
                 active = st.session_state.exp_cat == c["id"]
-                st.markdown(f'<div class="{"cat-pill-active" if active else ""}">', unsafe_allow_html=True)
-                if st.button(f"{c['icon']}\n{c['name']}", key=f"catbtn_{c['id']}", use_container_width=True):
+                if st.button(f"{c['icon']}\n{c['name']}", key=f"catbtn_{c['id']}", use_container_width=True,
+                             type="primary" if active else "secondary"):
                     st.session_state.exp_cat = c["id"]
                     st.rerun()
-                st.markdown('</div>', unsafe_allow_html=True)
 
-        sel = CAT_BY_ID[st.session_state.exp_cat]
+        sel = CAT_BY_ID.get(st.session_state.exp_cat) or EXPENSE_CATEGORIES[0]
         with st.container(border=True):
             st.write(f"선택한 카테고리: **{sel['icon']} {sel['name']}**")
             c1, c2 = st.columns([1, 2])
             with c1:
-                amount = st.number_input("금액(원)", min_value=0, step=1000, value=10000)
+                amount = st.number_input("금액(원)", min_value=0, step=1000, value=10000, key="exp_amount")
             with c2:
-                memo = st.text_input("메모", placeholder="예: 친구랑 점심 😋")
+                memo = st.text_input("메모", placeholder="예: 친구랑 점심 😋", key="exp_memo")
+
+            bud = monthly_budget_status(user)
+            if bud["configured"] and amount > 0:
+                after = bud["remaining"] - amount
+                if after >= 0:
+                    st.caption(f"💳 예산 {format_korean_money(bud['budget'])} 중 남은 금액 {format_korean_money(bud['remaining'])} "
+                               f"→ 기록 후 {format_korean_money(after)}")
+                else:
+                    st.caption(f"⚠️ 이 금액을 기록하면 이번 달 예산을 {format_korean_money(-after)} 넘어요.")
+            if amount >= IMPULSE_THRESHOLD:
+                for line in money_shadow_comparisons(amount, user):
+                    st.caption(f"☕ {line}")
 
             draft = st.session_state.get("_impulse_draft")
             if draft is None:
-                if st.button("💾 기록하기", type="primary", use_container_width=True):
+                if st.button("💾 기록하기", type="primary", use_container_width=True, key="exp_save"):
                     if amount <= 0:
                         st.error("금액을 확인해주세요.")
-                    elif amount > user.get("real_cash", 0):
-                        st.error("지갑 잔액이 부족합니다. 가계부 탭에서 수입을 먼저 추가하거나 지갑 잔액을 조정해주세요.")
                     elif amount >= IMPULSE_THRESHOLD:
-                        st.session_state["_impulse_draft"] = {"category": sel["id"], "amount": amount, "memo": memo}
+                        st.session_state["_impulse_draft"] = {
+                            "category": sel["id"], "amount": int(amount), "memo": memo}
                         st.rerun()
                     else:
-                        user["real_cash"] = user.get("real_cash", 0) - amount
-                        log_tx(user, {"kind": "expense", "category": sel["id"], "amount": amount, "memo": memo})
+                        add_expense(user, sel["id"], int(amount), memo)
                         _persist(user)
-                        st.success("기록 완료! 오늘도 한 걸음 레벨업 🌱")
-                        for line in money_shadow_comparisons(amount, user):
-                            st.caption(f"☕ {line}")
+                        flash(f"{sel['name']} {format_korean_money(amount)} 기록 완료 · 잔액 {format_korean_money(user['real_cash'])}", "🧾")
                         st.rerun()
             else:
                 st.warning(f"⏸️ **{format_korean_money(draft['amount'])}**은 {IMPULSE_THRESHOLD:,}원 이상 지출이에요 — "
@@ -1302,23 +1316,21 @@ def render_expense(user):
                     st.caption(f"☕ {line}")
                 d1, d2, d3 = st.columns(3)
                 with d1:
-                    if st.button("⏸️ 24시간 쿨다운 걸기", type="primary", use_container_width=True):
+                    if st.button("⏸️ 24시간 쿨다운 걸기", type="primary", use_container_width=True, key="draft_cooldown"):
                         create_pending_impulse(user, draft["category"], draft["amount"], draft["memo"])
                         _persist(user)
                         st.session_state["_impulse_draft"] = None
-                        st.toast("쿨다운에 담았어요. 아래 '충동구매 쿨다운' 목록에서 언제든 다시 결정할 수 있어요.")
+                        flash("쿨다운에 담았어요. 아래 '충동구매 쿨다운' 목록에서 언제든 다시 결정할 수 있어요.", "⏸️")
                         st.rerun()
                 with d2:
-                    if st.button("지금 바로 기록하기", use_container_width=True):
-                        user["real_cash"] = user.get("real_cash", 0) - draft["amount"]
-                        log_tx(user, {"kind": "expense", "category": draft["category"], "amount": draft["amount"],
-                                       "memo": draft["memo"]})
+                    if st.button("지금 바로 기록하기", use_container_width=True, key="draft_now"):
+                        add_expense(user, draft["category"], draft["amount"], draft["memo"])
                         _persist(user)
                         st.session_state["_impulse_draft"] = None
-                        st.success("기록 완료!")
+                        flash(f"기록 완료 · 잔액 {format_korean_money(user['real_cash'])}", "🧾")
                         st.rerun()
                 with d3:
-                    if st.button("취소", use_container_width=True):
+                    if st.button("취소", use_container_width=True, key="draft_cancel"):
                         st.session_state["_impulse_draft"] = None
                         st.rerun()
 
@@ -1344,40 +1356,70 @@ def render_expense(user):
                             if st.button("기록하기", key=f"imp_confirm_{p['id']}", use_container_width=True):
                                 resolve_pending_impulse(user, p["id"], "confirm")
                                 _persist(user)
+                                flash(f"{format_korean_money(p['amount'])} 기록 완료", "🧾")
                                 st.rerun()
                         with b2:
                             if st.button("포기 🎉", key=f"imp_cancel_{p['id']}", use_container_width=True):
                                 resolve_pending_impulse(user, p["id"], "cancel")
                                 _persist(user)
-                                st.toast(f"잘했어요! {format_korean_money(p['amount'])}을 아꼈어요 🎉")
+                                flash(f"잘했어요! {format_korean_money(p['amount'])}을 아꼈어요 🎉", "🎉")
                                 st.rerun()
 
     with tab_in:
         st.caption("월급, 용돈, 부수입 등 실제로 들어온 돈을 기록하면 잔액에 바로 반영돼요.")
         with st.container(border=True):
             ic = st.selectbox("수입 종류", [c["id"] for c in INCOME_CATEGORIES],
-                               format_func=lambda x: f"{INCOME_CAT_BY_ID[x]['icon']} {INCOME_CAT_BY_ID[x]['name']}")
+                               format_func=lambda x: f"{INCOME_CAT_BY_ID[x]['icon']} {INCOME_CAT_BY_ID[x]['name']}",
+                               key="income_cat")
             c1, c2 = st.columns([1, 2])
             with c1:
                 in_amount = st.number_input("금액(원)", min_value=0, step=10000, value=100000, key="income_amt")
             with c2:
                 in_memo = st.text_input("메모", placeholder="예: 7월 월급", key="income_memo")
-            if st.button("💵 수입 추가하기", type="primary", use_container_width=True):
+            if st.button("💵 수입 추가하기", type="primary", use_container_width=True, key="income_save"):
                 if in_amount <= 0:
                     st.error("금액을 확인해주세요.")
                 else:
-                    add_income(user, ic, in_amount, in_memo)
+                    add_income(user, ic, int(in_amount), in_memo)
                     _persist(user)
-                    st.success("수입이 추가됐어요!")
+                    flash(f"수입 {format_korean_money(in_amount)} 추가 · 잔액 {format_korean_money(user['real_cash'])}", "💵")
                     st.rerun()
 
     st.divider()
+    # ── 💳 이번 달 예산 (기록이 없어도 바로 설정할 수 있게 먼저 보여준다) ──
+    st.subheader("💳 이번 달 예산")
+    render_budget_panel(user)
+
     tx = [t for t in user["tx_log"] if t.get("kind") in ("expense", "income")]
     if not tx:
         st.info("아직 기록된 내역이 없어요. 위에서 첫 기록을 남겨보세요!")
         return
 
-    # ── 💡 사회초년생용 50/30/20 예산 자동분석 (최근 30일 기준) ──────────────
+    # ── 📊 월별 지출 추이 (최근 6개월) ───────────────────────────────────────
+    st.subheader("📊 월별 지출 추이")
+    series = monthly_expense_series(user, months=6)
+    if any(s["expense"] for s in series):
+        colors = ["#F5A524" if s["is_current"] else "#3182F6" for s in series]
+        fig = go.Figure(go.Bar(x=[s["label"] for s in series], y=[s["expense"] for s in series],
+                                marker_color=colors, text=[format_korean_money(s["expense"]) for s in series],
+                                textposition="outside", textfont=dict(size=10)))
+        fig.update_layout(**PLOTLY_DARK, height=260, showlegend=False, bargap=0.35)
+        fig.update_yaxes(showgrid=False, showticklabels=False)
+        fig.update_xaxes(showgrid=False)
+        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+        complete = [s for s in series if not s["is_current"] and s["expense"] > 0]
+        if complete:
+            this_m = series[-1]["expense"]
+            prev_m = series[-2]["expense"] if len(series) >= 2 else 0
+            if prev_m > 0:
+                diff_pct = (this_m / prev_m - 1) * 100
+                st.caption(f"지난달 같은 기간까지와 비교하면 이번 달 지출은 **{diff_pct:+.0f}%** "
+                           f"(이번 달은 아직 진행 중이라 월말까지 더 늘 수 있어요)")
+        st.caption("🟨 이번 달(진행 중) · 🟦 지난 달")
+    else:
+        st.caption("지출 기록이 쌓이면 월별 추이를 보여드려요.")
+
+    # ── 💡 50/30/20 예산 자동분석 (이번 달) ──────────────────────────────────
     st.subheader("💡 이번 달 예산 현황 (50/30/20 룰)")
     st.caption("고정비(주거·교통·의료·구독) 50% · 변동비(식비·카페·쇼핑·여가 등) 30% · 저축 20%를 기준으로 비교해요.")
     budget = analyze_budget_50_30_20(user)
@@ -1391,18 +1433,20 @@ def render_expense(user):
         with col:
             diff = (ratio - target) * 100
             flag = "🔴" if diff > 5 else ("🟢" if abs(diff) <= 5 else "🔵")
-            st.metric(label, f"{ratio*100:.0f}%", f"{diff:+.0f}%p vs 목표 {target*100:.0f}%")
+            ratio_txt = f"{ratio*100:.1f}%" if 0 < ratio < 0.1 else f"{ratio*100:.0f}%"
+            st.metric(label, ratio_txt, f"{diff:+.0f}%p vs 목표 {target*100:.0f}%")
             st.progress(min(1.0, ratio))
             st.caption(f"{flag} {format_korean_money(amt)}")
     if not budget["has_income"]:
-        st.caption("ℹ️ 최근 30일 수입 기록이 없어서 '저축' 비중은 계산할 수 없어요 — 수입 추가 탭에서 월급을 기록해보세요.")
+        st.caption("ℹ️ 이번 달 수입 기록이 없어 비중이 지출 총액 기준으로 계산돼요 — '수입 추가' 탭에서 월급을 기록하면 더 정확해져요.")
 
     # ── 🔁 구독료(반복 결제) 자동 감지 ────────────────────────────────────────
     subs = detect_recurring_subscriptions(user)
     if subs["confirmed"] or subs["candidates"]:
         st.subheader("🔁 매달 나가는 구독료 감지")
         if subs["confirmed"]:
-            st.caption(f"2개월 이상 반복 확인된 구독 · 월 예상 합계 **{format_korean_money(subs['monthly_total'])}**")
+            st.caption(f"2개월 이상 반복 확인된 구독 · 월 예상 합계 **{format_korean_money(subs['monthly_total'])}** "
+                       f"(1년이면 {format_korean_money(subs['monthly_total'] * 12)})")
             for s in subs["confirmed"]:
                 st.markdown(f"- **{s['label']}** · 월 {format_korean_money(s['monthly_cost'])} "
                             f"({s['months_seen']}개월 연속 감지)")
@@ -1416,16 +1460,55 @@ def render_expense(user):
     st.caption("지출 없이 지나간 날이 초록색으로 쌓여요. 최근 12주 기준")
     render_no_spend_calendar(user)
 
-    col_l, col_r = st.columns([3, 2])
-    with col_l:
-        st.subheader("최근 내역")
-        for t in tx[:15]:
+    # ── 🧾 내역 조회 (기간·구분·검색 필터 + CSV) ─────────────────────────────
+    st.subheader("🧾 내역 조회")
+    f1, f2, f3, f4 = st.columns([1.15, 0.9, 1.25, 1.35])
+    months_list = available_months(user)
+    month_labels = ["전체 기간"] + [f"{y}년 {m}월" for y, m in months_list]
+    sel_month = f1.selectbox("기간", month_labels, key="tx_month")
+    kind_map = {"전체": "all", "지출만": "expense", "수입만": "income"}
+    sel_kind_label = f2.selectbox("구분", list(kind_map.keys()), key="tx_kind")
+    cat_pool = [("전체", None)] + [(f"{c['icon']} {c['name']}", c["id"]) for c in EXPENSE_CATEGORIES] \
+               + [(f"{c['icon']} {c['name']}", c["id"]) for c in INCOME_CATEGORIES]
+    sel_cat_label = f3.selectbox("카테고리", [x[0] for x in cat_pool], key="tx_cat")
+    query = f4.text_input("검색어", placeholder="메모·카테고리", key="tx_query")
+    sort_map = {"최신순": "recent", "오래된순": "oldest", "금액 큰 순": "amount_desc", "금액 작은 순": "amount_asc"}
+    sel_sort = st.radio("정렬", list(sort_map.keys()), horizontal=True, key="tx_sort", label_visibility="collapsed")
+
+    start_ts = end_ts = None
+    if sel_month != "전체 기간":
+        idx = month_labels.index(sel_month) - 1
+        y, m = months_list[idx]
+        start_ts, end_ts = month_range_ts(y, m)
+    sel_cat = dict(cat_pool)[sel_cat_label]
+
+    items = filter_transactions(user["tx_log"], kind=kind_map[sel_kind_label],
+                                 categories=[sel_cat] if sel_cat else None,
+                                 start_ts=start_ts, end_ts=end_ts, query=query,
+                                 sort=sort_map[sel_sort])
+    summ = summarize_transactions(items)
+    s1, s2, s3, s4 = st.columns(4)
+    s1.metric("조회 건수", f"{summ['count']}건")
+    s2.metric("지출 합계", format_korean_money(summ["expense_total"]))
+    s3.metric("수입 합계", format_korean_money(summ["income_total"]))
+    s4.metric("순액", format_korean_money(summ["net"]))
+
+    if not items:
+        st.info("조건에 맞는 내역이 없어요. 필터를 바꿔보세요.")
+    else:
+        st.download_button(
+            "⬇️ 이 목록 CSV로 내려받기",
+            data="\ufeff" + transactions_to_csv(user, items),
+            file_name=f"머니레벨업_가계부_{today_kst().isoformat()}.csv",
+            mime="text/csv", use_container_width=False,
+        )
+        for t in items[:30]:
             is_income = t.get("kind") == "income"
             if is_income:
-                c = INCOME_CAT_BY_ID.get(t.get("category"), {"icon": "💵", "name": "수입", "color": "#3182F6"})
+                c = INCOME_CAT_BY_ID.get(t.get("category"), {"icon": "💵", "name": "수입"})
                 sign, accent = "+", "#3182F6"
             else:
-                c = CAT_BY_ID[t["category"]]
+                c = CAT_BY_ID.get(t.get("category"), {"icon": "🧾", "name": "기타", "color": "#90A4AE"})
                 sign, accent = "-", c.get("color", "#F04452")
             row_l, row_r = st.columns([6, 1])
             with row_l:
@@ -1434,24 +1517,28 @@ def render_expense(user):
                         <div class="exp-main">
                             <div class="exp-cat">{c['name']}</div>
                             <div class="exp-memo">{html.escape(t.get('memo') or '메모 없음')}</div>
-                            <div class="exp-time">{relative_time(t['ts'])}</div>
+                            <div class="exp-time">{kst_datetime(t.get('ts') or time.time()).strftime('%Y-%m-%d %H:%M')}</div>
                         </div>
-                        <div class="exp-amt">{sign}{format_korean_money(t['amount'])}</div>
+                        <div class="exp-amt">{sign}{format_korean_money(t.get('amount', 0))}</div>
                     </div>""", unsafe_allow_html=True)
             with row_r:
                 if st.button("🗑️", key=f"del_{t['id']}", help="이 기록 삭제"):
                     delete_tx(user, t["id"])
                     _persist(user)
+                    flash("기록을 삭제하고 잔액을 원래대로 돌려놨어요", "🗑️")
                     st.rerun()
+        if len(items) > 30:
+            st.caption(f"최근 30건만 표시했어요 (총 {len(items)}건). 기간·검색으로 좁혀보세요.")
 
-        expense_tx = [t for t in tx if t.get("kind") == "expense"]
-        if expense_tx:
-            st.subheader("또래 평균 대비 소비 비중")
+    # ── 👥 또래 평균 대비 소비 비중 (이번 달) ────────────────────────────────
+    month_expenses = filter_transactions(user["tx_log"], kind="expense", start_ts=month_start_ts())
+    if month_expenses:
+        with st.expander("👥 또래 평균 대비 내 소비 비중 보기"):
             st.caption("20~30대 1인가구 평균 소비 비중 대비 내 소비 비중 (통계청 가계동향조사 기반 추정치)")
             cat_sum = {}
-            for t in expense_tx:
-                name = CAT_BY_ID[t["category"]]["name"]
-                cat_sum[name] = cat_sum.get(name, 0) + t["amount"]
+            for t in month_expenses:
+                name = CAT_BY_ID.get(t.get("category"), {}).get("name", "기타")
+                cat_sum[name] = cat_sum.get(name, 0) + int(t.get("amount", 0) or 0)
             total = sum(cat_sum.values()) or 1
             for name, amt in sorted(cat_sum.items(), key=lambda x: -x[1]):
                 my_ratio = amt / total
@@ -1459,19 +1546,7 @@ def render_expense(user):
                 diff = (my_ratio - bench) * 100
                 st.caption(f"{name} · 나 {my_ratio*100:.1f}% vs 또래 {bench*100:.1f}% ({diff:+.1f}%p)")
                 st.progress(min(1.0, my_ratio))
-    with col_r:
-        expense_tx = [t for t in tx if t.get("kind") == "expense"]
-        if expense_tx:
-            st.subheader("카테고리별 비중")
-            cat_sum = {}
-            for t in expense_tx:
-                name = CAT_BY_ID[t["category"]]["name"]
-                cat_sum[name] = cat_sum.get(name, 0) + t["amount"]
-            fig = go.Figure(go.Pie(labels=list(cat_sum.keys()), values=list(cat_sum.values()), hole=0.55,
-                                    marker=dict(colors=[CAT_BY_ID[c["id"]]["color"] for c in EXPENSE_CATEGORIES
-                                                         if c["name"] in cat_sum])))
-            fig.update_layout(**PLOTLY_DARK, height=280, showlegend=True, legend=dict(font=dict(size=10)))
-            st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+
 
 
 # ── 목표 저축 (대표 목표 1개, 저축 총액 기준 추적) ─────────────────────────────
@@ -1485,8 +1560,14 @@ def render_goals(user):
             <div class="g-name">🏁 {html.escape(g['name'])}</div>
             <div class="g-sub">{format_korean_money(g['current'])} / {format_korean_money(g['target'])}</div>
             </div>""", unsafe_allow_html=True)
-        chase_bar(g["pct"], f"{g['pct']*100:.1f}% 달성", format_korean_money(g["target"] - g["current"]) + " 남음"
+        chase_bar(g["pct"], f"{g['pct']*100:.1f}% 달성", format_korean_money(g["remaining"]) + " 남음"
                   if g["pct"] < 1 else "목표 달성! 🎉", theme="growth")
+        if g["months"]:
+            if g["months_left"] > 0:
+                st.caption(f"⏱️ 목표 기간 {g['months']}개월 중 {g['months_left']}개월 남음 · "
+                           f"지금 페이스로는 매월 **{format_korean_money(round(g['required_monthly'] or 0))}**씩 모으면 목표에 닿아요")
+            else:
+                st.caption(f"⏱️ 목표 기간({g['months']}개월)이 지났어요 · 남은 {format_korean_money(g['remaining'])}을 모아야 해요")
         if g["pct"] >= 1.0:
             if award_badge(user, "goal_reached"):
                 st.balloons()
@@ -1502,11 +1583,10 @@ def render_goals(user):
     for i, p in enumerate(GOAL_PRESETS):
         with preset_cols[i]:
             active = st.session_state.goal_preset == p["id"]
-            st.markdown(f'<div class="{"cat-pill-active" if active else ""}">', unsafe_allow_html=True)
-            if st.button(f"{p['icon']}\n{p['name']}", key=f"goalpreset_{p['id']}", use_container_width=True):
+            if st.button(f"{p['icon']}\n{p['name']}", key=f"goalpreset_{p['id']}", use_container_width=True,
+                         type="primary" if active else "secondary"):
                 st.session_state.goal_preset = p["id"]
                 st.rerun()
-            st.markdown('</div>', unsafe_allow_html=True)
 
     preset = next(p for p in GOAL_PRESETS if p["id"] == st.session_state.goal_preset)
     st.caption(f"💬 {preset['desc']} · 참고 기간 {preset['months']}개월")
@@ -1514,15 +1594,22 @@ def render_goals(user):
     with st.form("goal_form"):
         name = st.text_input("목표 이름", value=("" if preset["id"] == "custom" else preset["name"]),
                               placeholder="예: 비상금 500만원 모으기, 유럽여행 자금")
-        target = st.number_input("목표 금액(원)", min_value=10000, step=100000, value=preset["target"])
+        gc1, gc2 = st.columns(2)
+        with gc1:
+            target = st.number_input("목표 금액(원)", min_value=10000, step=100000, value=preset["target"])
+        with gc2:
+            goal_months = st.number_input("목표 기간(개월, 0=기간 없음)", min_value=0, max_value=120,
+                                           value=int(preset["months"]))
         submitted = st.form_submit_button("목표 설정", type="primary")
         if submitted:
             if not name.strip():
                 st.error("목표 이름을 입력해주세요.")
+            elif target <= 0:
+                st.error("목표 금액을 확인해주세요.")
             else:
-                set_goal(user, name.strip(), target)
+                set_goal(user, name.strip(), int(target), int(goal_months))
                 _persist(user)
-                st.success("목표가 설정되었어요! 예/적금 탭에서 저축을 시작해보세요 🚀")
+                flash("목표가 설정되었어요! 예/적금 탭에서 저축을 시작해보세요 🚀", "🎯")
                 st.rerun()
 
 
@@ -1542,7 +1629,7 @@ def render_savings(user):
             with c1:
                 name = st.text_input("상품 이름", value=(preset["name"] if preset else ""),
                                       placeholder="예: 내맘대로 여행적금")
-                start = st.date_input("시작일", value=date.today())
+                start = st.date_input("시작일", value=today_kst())
                 months = st.number_input("기간(개월, 0=기간 없음)", min_value=0, max_value=120,
                                           value=(preset["months"] if preset else 12))
             with c2:
@@ -1565,7 +1652,7 @@ def render_savings(user):
                     user["savings"].append(s)
                     log_tx(user, {"kind": "savings_open", "name": s["name"], "amount": initial})
                     _persist(user)
-                    st.success("개설 완료! 꾸준히 납입하면서 쫓아가봐요 🐇")
+                    flash("개설 완료! 꾸준히 납입하면서 쫓아가봐요 🐇", "🏦")
                     st.rerun()
 
     if not user.get("savings"):
@@ -1603,13 +1690,17 @@ def render_savings(user):
                                            key=f"add_{s['id']}", label_visibility="collapsed")
             with dc2:
                 if st.button("💰 추가 납입", key=f"depbtn_{s['id']}", use_container_width=True):
-                    if add_amt <= 0 or user["real_cash"] < add_amt:
-                        st.error("금액을 확인해주세요.")
+                    if add_amt <= 0:
+                        st.error("납입할 금액을 입력해주세요.")
+                    elif user["real_cash"] < add_amt:
+                        st.error(f"지갑 잔액이 부족해요 (잔액 {format_korean_money(user['real_cash'])}). "
+                                 "가계부의 '수입 추가'로 먼저 채워넣을 수 있어요.")
                     else:
                         user["real_cash"] -= add_amt
                         s["amount"] += add_amt
                         log_tx(user, {"kind": "savings_deposit", "name": s["name"], "amount": add_amt})
                         _persist(user)
+                        flash(f"{s['name']}에 {format_korean_money(add_amt)} 납입했어요", "💰")
                         st.rerun()
             with dc3:
                 if st.button("🔓 해지(환급)", key=f"closebtn_{s['id']}", use_container_width=True):
@@ -1617,6 +1708,7 @@ def render_savings(user):
                     log_tx(user, {"kind": "savings_close", "name": s["name"], "amount": s["amount"]})
                     user["savings"] = [x for x in user["savings"] if x["id"] != s["id"]]
                     _persist(user)
+                    flash(f"{s['name']}을 해지하고 {format_korean_money(s['amount'])}을 지갑으로 돌려놨어요", "🔓")
                     st.rerun()
             st.write("")
 
@@ -1639,8 +1731,9 @@ def render_badges(user, market, display_name: str = "회원"):
         st.caption("레벨·뱃지·재무 건강 점수·리스크 체험관 성적을 한 장으로 모은 요약 카드예요. 공모전 제출용 캡처나 공유에 써보세요.")
         html_report = build_report_card_html(user, market, display_name)
         st.components.v1.html(html_report, height=560, scrolling=True)
+        safe_name = "".join(ch for ch in (display_name or "user") if ch.isalnum()) or "user"
         st.download_button("⬇️ HTML로 다운로드", data=html_report,
-                            file_name=f"{display_name or 'user'}_머니레벨업_리포트카드.html",
+                            file_name=f"{safe_name}_머니레벨업_리포트카드.html",
                             mime="text/html")
 
     cols = st.columns(6)
@@ -1745,37 +1838,47 @@ def render_ai_coach(user, market):
         st.rerun()
 
     if st.session_state.get("_coach_pending"):
-        spending = {}
-        for t in user["tx_log"]:
-            if t.get("kind") == "expense":
-                name = CAT_BY_ID[t["category"]]["name"]
-                spending[name] = spending.get(name, 0) + t["amount"]
+        result = None
+        try:
+            spending = {}
+            for t in user["tx_log"]:
+                if t.get("kind") == "expense":
+                    name = CAT_BY_ID.get(t.get("category"), {"name": "기타"})["name"]
+                    spending[name] = spending.get(name, 0) + int(t.get("amount", 0) or 0)
 
-        portfolio_summary = []
-        for aid, pos in user.get("portfolio", {}).items():
-            a = ASSET_BY_ID[aid]
-            val = pos["qty"] * market["prices"].get(aid, 0)
-            portfolio_summary.append({"name": a["name"], "type": a["type"], "value": val})
+            portfolio_summary = []
+            for aid, pos in user.get("portfolio", {}).items():
+                a = ASSET_BY_ID.get(aid)
+                if not a:
+                    continue
+                val = pos.get("qty", 0) * market["prices"].get(aid, 0)
+                portfolio_summary.append({"name": a["name"], "type": a["type"], "value": val})
 
-        savings_total = total_saving_amount(user)
+            savings_total = total_saving_amount(user)
 
-        with st.status("코치를 소환하는 중...", expanded=True) as status:
-            st.write("📡 소비·투자·저축 데이터 수집 중...")
-            time.sleep(0.4)
-            st.write("🧠 패턴 분석 중...")
-            time.sleep(0.4)
-            result = get_financial_diagnosis(spending, portfolio_summary, savings_total, user.get("real_cash", 0))
-            st.write("✨ 인사이트 정리 중...")
-            time.sleep(0.3)
-            status.update(label="진단 완료!", state="complete", expanded=False)
+            with st.status("코치를 소환하는 중...", expanded=True) as status:
+                st.write("📡 소비·투자·저축 데이터 수집 중...")
+                time.sleep(0.3)
+                st.write("🧠 패턴 분석 중...")
+                result = get_financial_diagnosis(spending, portfolio_summary, savings_total,
+                                                 user.get("real_cash", 0))
+                st.write("✨ 인사이트 정리 중...")
+                status.update(label="진단 완료!", state="complete", expanded=False)
 
-        st.session_state["ai_result"] = result
-        st.session_state["_coach_pending"] = False
-        st.session_state["_ai_busy"] = False
-        user["ai_coach_count"] = user.get("ai_coach_count", 0) + 1
-        if award_badge(user, "ai_first"):
-            st.toast("🏅 뱃지 획득: AI와 첫 상담", icon="🎉")
-        _persist(user)
+            st.session_state["ai_result"] = result
+            user["ai_coach_count"] = user.get("ai_coach_count", 0) + 1
+            if award_badge(user, "ai_first"):
+                st.toast("🏅 뱃지 획득: AI와 첫 상담", icon="🎉")
+            _persist(user)
+        except Exception as e:
+            # 응답 도중 예외가 나도 자동새로고침이 영구히 멈추지 않도록 상태를 반드시 되돌린다.
+            st.session_state["ai_result"] = {
+                "hype_line": "", "summary": "코치 응답 중 문제가 생겼어요. 다시 시도해주세요.",
+                "spending_insight": "", "investing_insight": "", "action_items": [],
+                "risk_level": "-", "_error": True, "_error_detail": repr(e)}
+        finally:
+            st.session_state["_coach_pending"] = False
+            st.session_state["_ai_busy"] = False
         st.rerun()
 
     result = st.session_state.get("ai_result")
@@ -1843,7 +1946,7 @@ def render_ai_coach(user, market):
         with st.container(border=True):
             st.markdown(report_md)
         st.download_button("⬇️ 리포트 다운로드 (.md)", data=report_md,
-                            file_name=f"머니레벨업_재무리포트_{date.today().isoformat()}.md",
+                            file_name=f"머니레벨업_재무리포트_{today_kst().isoformat()}.md",
                             mime="text/markdown", use_container_width=True)
 
 
@@ -1876,41 +1979,49 @@ def render_ai_chat(user, market):
         with st.chat_message("user"):
             st.write(pending_question)
 
-        spending = {}
-        for t in user["tx_log"]:
-            if t.get("kind") == "expense":
-                name = CAT_BY_ID[t["category"]]["name"]
-                spending[name] = spending.get(name, 0) + t["amount"]
-        portfolio_summary = []
-        for aid, pos in user.get("portfolio", {}).items():
-            a = ASSET_BY_ID[aid]
-            val = pos["qty"] * market["prices"].get(aid, 0)
-            portfolio_summary.append({"name": a["name"], "type": a["type"], "value": val})
-        context = {
-            "real_cash": user.get("real_cash", 0),
-            "savings_total": total_saving_amount(user),
-            "spending_by_category": spending,
-            "portfolio": portfolio_summary,
-            "financial_health_score": financial_health_score(user, market)["score"],
-            "risk_profile": (user.get("risk_profile") or {}).get("profile_name"),
-        }
-        history_payload = [{"role": ("user" if m["role"] == "user" else "model"), "text": m["text"]}
-                            for m in user["chat_history"][-10:]]
+        try:
+            spending = {}
+            for t in user["tx_log"]:
+                if t.get("kind") == "expense":
+                    name = CAT_BY_ID.get(t.get("category"), {"name": "기타"})["name"]
+                    spending[name] = spending.get(name, 0) + int(t.get("amount", 0) or 0)
+            portfolio_summary = []
+            for aid, pos in user.get("portfolio", {}).items():
+                a = ASSET_BY_ID.get(aid)
+                if not a:
+                    continue
+                val = pos.get("qty", 0) * market["prices"].get(aid, 0)
+                portfolio_summary.append({"name": a["name"], "type": a["type"], "value": val})
+            context = {
+                "real_cash": user.get("real_cash", 0),
+                "savings_total": total_saving_amount(user),
+                "spending_by_category": spending,
+                "portfolio": portfolio_summary,
+                "financial_health_score": financial_health_score(user, market)["score"],
+                "risk_profile": (user.get("risk_profile") or {}).get("profile_name"),
+            }
+            history_payload = [{"role": ("user" if m["role"] == "user" else "model"), "text": m["text"]}
+                                for m in user["chat_history"][-10:]]
 
-        with st.chat_message("assistant"):
-            with st.spinner("생각하는 중..."):
-                answer, chat_error = chat_with_coach(history_payload, context)
-            st.write(answer)
-            if chat_error:
-                st.caption("⚠️ 응답이 원활하지 않았어요. 아래 채팅창에 같은 질문을 다시 보내주시면 돼요.")
-        user["chat_history"].append({"role": "coach", "text": answer})
-        user["chat_history"] = user["chat_history"][-40:]
-        user["ai_coach_count"] = user.get("ai_coach_count", 0) + 1
-        if award_badge(user, "ai_first"):
-            st.toast("🏅 뱃지 획득: AI와 첫 상담", icon="🎉")
-        st.session_state["_chat_pending_question"] = None
-        st.session_state["_ai_busy"] = False
-        _persist(user)
+            with st.chat_message("assistant"):
+                with st.spinner("생각하는 중..."):
+                    answer, chat_error = chat_with_coach(history_payload, context)
+                st.write(answer)
+                if chat_error:
+                    st.caption("⚠️ 응답이 원활하지 않았어요. 아래 채팅창에 같은 질문을 다시 보내주시면 돼요.")
+            user["chat_history"].append({"role": "coach", "text": answer})
+            user["chat_history"] = user["chat_history"][-40:]
+            user["ai_coach_count"] = user.get("ai_coach_count", 0) + 1
+            if award_badge(user, "ai_first"):
+                st.toast("🏅 뱃지 획득: AI와 첫 상담", icon="🎉")
+            _persist(user)
+        except Exception as e:
+            st.error("응답을 가져오는 중 문제가 생겼어요. 같은 질문을 다시 보내주세요.")
+            with st.expander("🔧 오류 상세"):
+                st.code(repr(e))
+        finally:
+            st.session_state["_chat_pending_question"] = None
+            st.session_state["_ai_busy"] = False
         st.rerun()
 
     if pending_question is None and user.get("chat_history") and st.button("🧹 대화 초기화"):
@@ -2101,14 +2212,15 @@ def render_retirement(user, age: int):
     st.caption("지금의 저축 속도로 은퇴 시점에 얼마가 모이는지, 필요한 노후자금과 비교해봅니다. "
                "'연간 생활비의 25배' 휴리스틱(4% 인출룰 근사)을 사용한 교육용 근사 계산입니다.")
 
-    current_total = round(real_net_worth(user) + mock_total_value(user, get_market()))
+    current_total = round(real_net_worth(user))
     c1, c2, c3 = st.columns(3)
     with c1:
         current_age = st.number_input("현재 나이", min_value=15, max_value=80, value=int(age), step=1)
-        retire_age = st.number_input("은퇴 목표 나이", min_value=current_age + 1, max_value=90, value=max(current_age + 1, 65), step=1)
+        retire_age = st.number_input("은퇴 목표 나이", min_value=current_age + 1, max_value=90,
+                                      value=max(current_age + 1, 65), step=1)
     with c2:
         current_assets = st.number_input("현재 총자산(원)", min_value=0, value=max(0, current_total), step=100_000,
-                                          help="대시보드의 순자산(실제+모의)을 기본값으로 불러왔어요. 직접 수정 가능합니다.")
+                                          help="실제 자금(지갑+예적금)을 기본값으로 불러왔어요. 모의투자는 연습용이라 제외했습니다. 직접 수정 가능합니다.")
         monthly_saving = st.number_input("매월 추가 저축/투자액(원)", min_value=0, value=300_000, step=50_000)
     with c3:
         annual_return = st.slider("예상 연 수익률(%)", 0.0, 12.0, 5.0, 0.5)
@@ -2157,7 +2269,7 @@ def build_report_card_html(user, market, display_name: str = "회원") -> str:
     real_nw = round(real_net_worth(user))
     mock_val = round(mock_total_value(user, market))
     badge_count = len(user.get("badges", []))
-    today = date.today().strftime("%Y.%m.%d")
+    today = today_kst().strftime("%Y.%m.%d")
     name = html.escape(display_name or "회원")
 
     return f"""<!DOCTYPE html>
@@ -2236,7 +2348,10 @@ def build_report_card_html(user, market, display_name: str = "회원") -> str:
 def render_guide_sections(expand_first: bool = True):
     for i, sec in enumerate(GUIDE_SECTIONS):
         with st.expander(f"{sec['icon']}  {sec['title']}", expanded=(expand_first and i == 0)):
-            st.markdown(f'<span class="guide-step-num">{i+1}</span>&nbsp;{sec["body"]}', unsafe_allow_html=True)
+            # 예전에는 번호 배지와 본문을 한 덩어리 raw HTML로 넣어서, 본문의 **굵게**·- 목록·문단
+            # 구분이 마크다운으로 해석되지 않고 글자 그대로("**", "-") 보였다.
+            st.markdown(f'<span class="guide-step-num">{i+1}</span>', unsafe_allow_html=True)
+            st.markdown(sec["body"])
             for tip in sec.get("tips", []):
                 st.caption(f"💡 {tip}")
 
@@ -2274,8 +2389,9 @@ def render_guide_page(user, first_visit: bool):
 
 
 def _make_uid(name: str, birth_year: int) -> str:
-    slug = "".join(ch for ch in name.strip().lower() if ch.isalnum())
-    return f"{slug}_{birth_year}"
+    """이름+출생연도로 만드는 저장 키. 공백·특수문자를 지우고 소문자로 맞춘다."""
+    slug = "".join(ch for ch in str(name).strip().lower() if ch.isalnum())
+    return f"{slug}_{int(birth_year)}"
 
 
 def render_signup_gate():
@@ -2332,24 +2448,32 @@ def render_signup_gate():
 
     with st.container(border=True):
         st.subheader("시작하기 전에")
+        entry_mode = st.radio("이용 모드", ["🆕 처음 시작해요", "🔑 이어서 할게요"], horizontal=True,
+                               key="entry_mode", label_visibility="collapsed")
         if db_available():
-            st.caption("계정 가입 없이, 이름·출생연도·4자리 PIN만 입력하면 돼요. 같은 이름+출생연도로 다시 오실 땐 처음 정한 PIN을 입력하면 이어서 할 수 있어요. (PIN은 동명이인끼리 데이터가 섞이지 않도록 확인하는 용도예요)")
+            st.caption("계정 가입 없이, 이름·출생연도·4자리 PIN만 입력하면 돼요. "
+                       "같은 이름+출생연도+PIN으로 다시 오면 오늘까지의 기록이 그대로 이어져요.")
         else:
             st.caption("⚠️ 현재 저장소(DB)가 연결되지 않아 이번 방문 동안만 데이터가 유지돼요.")
         with st.form("signup_form"):
-            name = st.text_input("이름 (또는 닉네임)", placeholder="예: 김효민")
+            name = st.text_input("이름 (또는 닉네임)", placeholder="예: 김효민", max_chars=20)
             birth_year = st.number_input("출생연도", min_value=1950, max_value=2015, value=2000, step=1)
             pin = st.text_input("4자리 PIN", placeholder="숫자 4자리, 예: 1234", max_chars=4, type="password",
                                   help="비밀번호 대신 쓰는 4자리 숫자예요. 다음에 같은 이름+출생연도로 올 때 이 PIN을 똑같이 입력해야 내 기록을 이어서 볼 수 있어요.")
-            st.markdown("**💰 이미 갖고 있는 돈이 있나요?** (처음 한 번만 입력하면 돼요, 나중에 사이드바에서 수정 가능)")
-            ic1, ic2 = st.columns(2)
-            with ic1:
-                initial_cash = st.number_input("현재 통장/지갑 잔액 (원)", min_value=0, value=0, step=10_000,
-                                                 help="이미 갖고 있는 현금·예금 등 바로 쓸 수 있는 돈")
-            with ic2:
-                initial_savings = st.number_input("이미 들고 있는 예/적금 총액 (원)", min_value=0, value=0, step=10_000,
-                                                    help="가입해둔 적금·예금이 있다면 그 합계를 입력하세요")
-            st.caption("둘 다 0으로 두면 기존처럼 0원부터 시작해요. 모의투자 시드머니는 이 설정과 무관하게 별도로 지급됩니다.")
+            initial_cash, initial_savings = 0, 0
+            if entry_mode.startswith("🆕"):
+                st.markdown("**💰 이미 갖고 있는 돈이 있나요?** (처음 한 번만 입력하면 돼요, 나중에 사이드바에서 수정 가능)")
+                ic1, ic2 = st.columns(2)
+                with ic1:
+                    initial_cash = st.number_input("현재 통장/지갑 잔액 (원)", min_value=0, value=0, step=10_000,
+                                                     help="이미 갖고 있는 현금·예금 등 바로 쓸 수 있는 돈")
+                with ic2:
+                    initial_savings = st.number_input("이미 들고 있는 예/적금 총액 (원)", min_value=0, value=0, step=10_000,
+                                                        help="가입해둔 적금·예금이 있다면 그 합계를 입력하세요")
+                st.caption("둘 다 0으로 두면 0원부터 시작해요. 모의투자 시드머니는 이 설정과 무관하게 별도로 지급됩니다.")
+            else:
+                st.caption("전에 정한 이름·출생연도·4자리 PIN을 그대로 입력하면 저장된 기록을 이어서 불러와요. "
+                           "처음 시작하는 게 아니라면 아래 초기 자금 입력은 필요 없어요.")
             submitted = st.form_submit_button("시작하기", type="primary", use_container_width=True)
             if submitted:
                 if not name.strip():
@@ -2358,7 +2482,7 @@ def render_signup_gate():
                     st.error("PIN은 숫자 4자리로 입력해주세요.")
                 else:
                     uid = _make_uid(name, int(birth_year))
-                    ok, err = verify_pin(uid, pin)
+                    ok, err, pin_mode = verify_pin(uid, pin)
                     if not ok:
                         st.error(err)
                     else:
@@ -2366,13 +2490,13 @@ def render_signup_gate():
                         st.session_state["_pending_initial_cash"] = int(initial_cash)
                         st.session_state["_pending_initial_savings"] = int(initial_savings)
                         st.session_state["_pending_pin"] = pin
+                        st.session_state["_pending_pin_mode"] = pin_mode
                         st.rerun()
 
 
 # ── 메인 ──────────────────────────────────────────────────────────────────
 def main():
     st.markdown(CSS, unsafe_allow_html=True)
-    inject_my_page_button()
 
     if "profile" not in st.session_state:
         render_signup_gate()
@@ -2386,7 +2510,9 @@ def main():
     user = get_user(uid,
                      initial_real_cash=st.session_state.pop("_pending_initial_cash", None),
                      initial_savings=st.session_state.pop("_pending_initial_savings", 0),
-                     pin=st.session_state.pop("_pending_pin", None))
+                     pin=st.session_state.pop("_pending_pin", None),
+                     pin_mode=st.session_state.pop("_pending_pin_mode", None))
+    render_flash()
     market = tick_market()
     record_net_worth_point(user, market)
     newly = check_habit_badges(user, market) + check_risk_lab_badges(user) + check_streak_badges(user) + check_impulse_badges(user)
@@ -2397,10 +2523,13 @@ def main():
         render_guide_page(user, first_visit=not user.get("guide_seen"))
         return
 
-    age = time.localtime().tm_year - profile["birth_year"] + 1  # 한국식 나이
+    age = today_kst().year - profile["birth_year"] + 1  # 한국식 나이
 
     with st.sidebar:
-        st.write(f"👋 **{profile['name']}**님 ({age}세)")
+        st.markdown(f"""<div class="side-profile">
+            <div class="sp-name">{html.escape(profile['name'])}님</div>
+            <div class="sp-sub">{age}세 · 가입 {kst_datetime(user.get('created_at') or time.time()).strftime('%Y.%m.%d')} · 머니레벨업</div>
+            </div>""", unsafe_allow_html=True)
         if st.button("📖 이용 가이드 다시 보기", use_container_width=True):
             st.session_state["_show_guide_overlay"] = True
             st.rerun()
@@ -2419,15 +2548,17 @@ def main():
         level, pct, next_ceil = xp_progress(user["xp"])
         st.markdown(f"<span class='level-badge'>⭐ 레벨 {level} · XP {user['xp']}</span>", unsafe_allow_html=True)
         st.progress(pct)
+        st.caption(f"다음 레벨까지 {max(0, next_ceil - user['xp'])} XP")
         st.caption(f"🏅 뱃지 {len(user.get('badges', []))} / {len(BADGES)}개 보유")
 
         st.divider()
         # ── 🔓 로그아웃: DB 기록은 그대로 두고 세션만 정리한다. 같은 이름+출생연도+PIN으로
         # 다시 로그인하면 오늘까지의 기록이 전부 그대로 이어진다 (아래 '처음부터 다시 시작'과는 다름). ──
         if st.button("🔓 로그아웃", use_container_width=True):
-            _persist(user)  # 세션을 지우기 전에 마지막 상태를 한 번 더 확실히 저장
+            _persist(user, force=True)  # 세션을 지우기 전에 마지막 상태를 한 번 더 확실히 저장
             for k in ("user", "market", "ai_result", "ai_report_md", "ai_report_error", "profile",
-                      "_last_save_ok", "_last_save_ts", "_is_new_user", "_show_guide_overlay"):
+                      "_last_save_ok", "_last_save_ts", "_last_saved_fingerprint", "_is_new_user",
+                      "_show_guide_overlay", "_flash_queue"):
                 st.session_state.pop(k, None)
             st.rerun()
         if db_available():
@@ -2440,7 +2571,8 @@ def main():
             confirm_reset = st.checkbox("정말로 모든 기록을 삭제할래요", key="_confirm_reset")
             if st.button("🔄 처음부터 다시 시작", disabled=not confirm_reset, use_container_width=True):
                 save_user(uid, default_user())  # 저장된 기록도 함께 초기화
-                for k in ("user", "market", "ai_result", "profile", "_last_save_ok", "_last_save_ts", "_confirm_reset"):
+                for k in ("user", "market", "ai_result", "profile", "_last_save_ok", "_last_save_ts",
+                          "_last_saved_fingerprint", "_confirm_reset"):
                     st.session_state.pop(k, None)
                 st.rerun()
 
