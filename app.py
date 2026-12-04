@@ -2527,6 +2527,10 @@ def main():
         st.toast(f"🏅 뱃지 획득: {BADGE_BY_ID[bid]['name']}", icon="🎉")
 
     if not user.get("guide_seen") or st.session_state.get("_show_guide_overlay"):
+        # ⚠️ 가이드 화면은 아래에서 바로 return 하기 때문에, 여기서 저장하지 않으면
+        # 가입 직후 입력한 초기 자금/예적금과 그 실행에서 획득한 뱃지·XP가 DB에 남지 않는다.
+        # (실배포에서 확인된 실제 버그: 120만원 입력 후 새로고침하면 0원으로 시작함)
+        _persist(user, force=True)
         render_guide_page(user, first_visit=not user.get("guide_seen"))
         return
 
