@@ -435,7 +435,7 @@ div[data-testid="stRadio"] label:hover { background: var(--brand-soft); color: v
 /* 기본 라디오 등그라미 숨기기 — 단, '메뉴' 탭 내비게이션에만 적용한다(선택지가 실제로
    표시돼야 하는 레버리지 배율·사기 훈련·투자성향 설문 라디오는 그대로 둔다).
    nav 라디오는 key="_active_nav"라서 컨테이너에 .st-key-_active_nav 클래스가 붙는다. */
-.st-key-_active_nav div[data-testid="stRadioOption"] > div > div:first-child {
+.st-key-_active_nav [data-testid="stRadioOption"] > div > div:first-child {
     display: none !important;
 }
 div[data-testid="stRadio"] label:has(input:checked) { background: var(--brand) !important; color: #fff !important; }
