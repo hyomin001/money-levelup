@@ -5,3 +5,5 @@ streamlit-autorefresh>=1.0.1
 pymongo>=4.7
 google-genai>=1.20.0
 tzdata>=2024.1
+
+# 2026-12-04: 배포 프로세스의 낡은 모듈 캐시 문제로 재빌드를 유도하기 위해 주석 추가
