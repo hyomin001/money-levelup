@@ -432,7 +432,12 @@ div[data-testid="stRadio"] label {
     transition: background .15s, color .15s; cursor: pointer;
 }
 div[data-testid="stRadio"] label:hover { background: var(--brand-soft); color: var(--brand-deep); }
-div[data-testid="stRadio"] label > div:first-child { display: none; }  /* 기본 라디오 동그라미 숨김 */
+/* 기본 라디오 등그라미 숨기기 — 단, '메뉴' 탭 내비게이션에만 적용한다(선택지가 실제로
+   표시돼야 하는 레버리지 배율·사기 훈련·투자성향 설문 라디오는 그대로 둔다).
+   nav 라디오는 key="_active_nav"라서 컨테이너에 .st-key-_active_nav 클래스가 붙는다. */
+.st-key-_active_nav div[data-testid="stRadioOption"] > div > div:first-child {
+    display: none !important;
+}
 div[data-testid="stRadio"] label:has(input:checked) { background: var(--brand) !important; color: #fff !important; }
 
 /* ── 버튼 ── */
@@ -1503,6 +1508,8 @@ def render_expense(user):
     if not items:
         st.info("조건에 맞는 내역이 없어요. 필터를 바꿔보세요.")
     else:
+        if any(t.get("is_adjustment") or t.get("is_setup") for t in items):
+            st.caption("ℹ️ 초기 잔액 설정·잔액 보정 기록은 목록에는 보이지만 위 합계에서는 제외돼요.")
         st.download_button(
             "⬇️ 이 목록 CSV로 내려받기",
             data="\ufeff" + transactions_to_csv(user, items),
