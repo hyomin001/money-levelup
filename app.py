@@ -601,12 +601,19 @@ div[data-testid="stVerticalBlockBorderWrapper"] > div[data-testid="stVerticalBlo
 
 /* ══════════ 폰트 폴백 ══════════
    Google Fonts(Noto Sans KR)를 못 불러오면 기본 글꼴이 명조계열로 떨어져 화면이 깨져 보였다.
-   시스템 한글 폰트를 반드시 뒤에 붙여 어떤 환경에서나 본문기가 나오도록 한다. */
-html, body, .stApp, .stMarkdown, .stMarkdown p, .stMarkdown li, p, span, div, label, li,
-button, input, textarea, select, [data-testid="stText"], [data-testid="stMetricValue"] {
-    font-family: var(--ml-font) !important;
+   시스템 한글 폰트를 뒤에 붙여 어떤 환경에서나 본문기가 나오도록 한다.
+   ⚠️ span/div 전체에 !important로 걸면 Streamlit의 아이콘 폰트(Material Symbols)까지 덮어써서
+   확장기 화살표가 '_arrow_right' 같은 글자로 보인다. 글자가 들어가는 요소만 지정한다. */
+.stMarkdown, .stMarkdown p, .stMarkdown li, p, li, label,
+button, input, textarea, select, [data-testid="stText"], [data-testid="stCaptionContainer"] {
+    font-family: var(--ml-font);
 }
 h1, h2, h3, h4, .ml-hero h1, .db-greet .db-hello { font-family: var(--ml-font) !important; }
+/* 아이콘은 원래 아이콘 폰트를 유지 */
+[data-testid="stIconMaterial"], span[data-testid="stIconMaterial"],
+.material-symbols-rounded, .material-symbols-outlined, .material-icons {
+    font-family: 'Material Symbols Rounded', 'Material Symbols Outlined', 'Material Icons' !important;
+}
 
 /* ══════════ 모의투자 종목 카드 (container(key=...) 기반) ══════════ */
 [class*="st-key-acard_"] button {
