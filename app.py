@@ -42,7 +42,7 @@ from utils.core import (
     recent_expense_presets, transactions_to_csv,
 )
 from utils.ai_coach import get_financial_diagnosis, get_risk_profile, get_full_report, chat_with_coach, get_quota_status, ai_configured
-from utils.database import db_available
+from utils.database import db_available, delete_doc
 
 st.set_page_config(page_title="머니레벨업 | AI 금융 코치", page_icon="💡", layout="wide")
 
@@ -2581,7 +2581,10 @@ def main():
             st.caption("저장된 모든 기록을 영구히 지우고 새 계정처럼 처음부터 시작해요. 로그아웃과 달리 되돌릴 수 없어요.")
             confirm_reset = st.checkbox("정말로 모든 기록을 삭제할래요", key="_confirm_reset")
             if st.button("🔄 처음부터 다시 시작", disabled=not confirm_reset, use_container_width=True):
-                save_user(uid, default_user())  # 저장된 기록도 함께 초기화
+                # 저장된 문서를 '빈 기본값으로 덮어쓰기'가 아니라 삭제한다. 덮어쓰기면 같은 이름으로
+                # 바로 다시 가입했을 때 기존 계정으로 판정되어 새로 입력한 초기 자금이 무시되는 문제가 있었다.
+                # (DB 미연결 환경에서는 세션만 지워지고 다시 시작한다)
+                delete_doc("users", uid)
                 for k in ("user", "market", "ai_result", "profile", "_last_save_ok", "_last_save_ts",
                           "_last_saved_fingerprint", "_confirm_reset"):
                     st.session_state.pop(k, None)

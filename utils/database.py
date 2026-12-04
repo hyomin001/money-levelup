@@ -113,5 +113,20 @@ def update_fields(collection: str, key: str, fields: dict) -> bool:
         return False
 
 
+def delete_doc(collection: str, key: str) -> bool:
+    """문서를 실제로 삭제한다. ('처음부터 다시 시작'처럼 사용자가 명시적으로 동의한 초기화에 사용)
+    빈 기본 문서를 덮어쓰는 방식이면, 같은 이름+출생연도로 곧바로 다시 가입할 때
+    '이미 기록이 있는 계정'으로 판정돼서 새로 입력한 초기 자금이 무시되기 때문에 삭제로 바꿨다."""
+    col = _col(collection)
+    if col is None:
+        return False
+    try:
+        col.delete_one({"_id": key})
+        return True
+    except Exception as e:
+        logging.error(f"[delete_doc] {collection}/{key} 삭제 실패: {e}")
+        return False
+
+
 def db_available() -> bool:
     return get_mongo_client() is not None
