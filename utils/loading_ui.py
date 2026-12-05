@@ -27,7 +27,7 @@ LOADING_TEXT = "잠시만요, 처리 중이에요..."
 DEFAULT_ACCENT = "#3182F6"
 
 SHOW_DELAY_MS = 140        # 클릭 직후 실행 — 이보다 짧으면 깜빡임 방지로 생략
-LONG_RUN_DELAY_MS = 800      # 클릭 없이 도는 서버 작업(첫 로딩·자동 갱신)
+LONG_RUN_DELAY_MS = 2500      # 클릭 없이 도는 서버 작업(첫 로딩·자동 갱신)
 SAFETY_TIMEOUT_MS = 15000     # 안전 타임아웃(ms)
 
 _CSS_TEMPLATE = """
@@ -103,7 +103,7 @@ html:not(.hml-js) [data-testid="stApp"][data-test-script-state="running"]::after
   background: rgba(8, 10, 14, 0.55);
   pointer-events: none;
   opacity: 0;
-  animation: hml-loading-fallback 120ms ease 140ms forwards;
+  animation: hml-loading-fallback 120ms ease __SHOW__ms forwards;
 }
 @keyframes hml-loading-fallback {
   to { opacity: 1; }
@@ -124,9 +124,9 @@ _SCRIPT_TEMPLATE = """
   if (doc.getElementById("@@MARKER@@") && parentWin.__hmlLoadingInstalled) return;  // 이미 설치됨
   parentWin.__hmlLoadingInstalled = true;
 
-  var SHOW_DELAY = 140;        // 이보다 짧게 끝나는 갱신은 넘긴다
-  var LONG_RUN_DELAY = 800;      // 클릭 없이 도는 서버 작업
-  var SAFETY_MS = 15000;     // 안전 타임아웃
+  var SHOW_DELAY = __SHOW__;        // 이보다 짧게 끝나는 갱신은 넘긴다
+  var LONG_RUN_DELAY = __LONG__;      // 클릭 없이 도는 서버 작업
+  var SAFETY_MS = __SAFETY__;     // 안전 타임아웃
   var CLICK_WINDOW = 2000;       // 클릭 후 이 시간 안에 시작된 실행만 '클릭 때문'으로 본다
 
   var head = doc.head || doc.documentElement;
@@ -314,9 +314,9 @@ def loading_script(accent: str = DEFAULT_ACCENT) -> str:
     return (
         _SCRIPT_TEMPLATE.replace("@@MARKER@@", LOADING_MARKER)
         .replace("__TEXT__", LOADING_TEXT)
-        .replace("140", str(SHOW_DELAY_MS))
-        .replace("800", str(LONG_RUN_DELAY_MS))
-        .replace("15000", str(SAFETY_TIMEOUT_MS))
+        .replace("__SHOW__", str(SHOW_DELAY_MS))
+        .replace("__LONG__", str(LONG_RUN_DELAY_MS))
+        .replace("__SAFETY__", str(SAFETY_TIMEOUT_MS))
         .replace("__CSS_JSON__", json.dumps(loading_css(accent)))
     )
 
