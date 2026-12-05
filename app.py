@@ -43,8 +43,12 @@ from utils.core import (
 )
 from utils.ai_coach import get_financial_diagnosis, get_risk_profile, get_full_report, chat_with_coach, get_quota_status, ai_configured
 from utils.database import db_available, delete_doc
+from utils.loading_ui import inject_loading_ui
 
 st.set_page_config(page_title="머니레벨업 | AI 금융 코치", page_icon="💡", layout="wide")
+
+# ── 전역 로딩 UI (버튼·탭·메뉴·폼 제출 시 반투명 오버레이 + 스피너) ──
+inject_loading_ui()
 
 ASSET_BY_ID = {a["id"]: a for a in ASSET_CONFIG}
 CAT_BY_ID = {c["id"]: c for c in EXPENSE_CATEGORIES}
@@ -1117,22 +1121,23 @@ def render_invest(user, market):
         st.caption(f"예상 금액 **{format_korean_money(buy_qty * price)}** · 지금 살 수 있는 최대 {affordable}주")
         if st.button("매수", type="primary", use_container_width=True, key=f"buy_{asset_id}",
                      disabled=affordable == 0):
-            cost = buy_qty * price
-            if affordable == 0:
-                st.error("모의투자 잔고가 부족합니다. (실제 자금과는 별개예요)")
-            elif buy_qty > affordable:
-                st.error(f"잔고가 부족해요 — 최대 {affordable}주까지 살 수 있어요.")
-            else:
-                user["mock_cash"] -= cost
-                pos = user["portfolio"].get(asset_id, {"qty": 0, "avg_price": price})
-                total_qty = pos["qty"] + buy_qty
-                pos["avg_price"] = (pos["avg_price"] * pos["qty"] + cost) / total_qty
-                pos["qty"] = total_qty
-                user["portfolio"][asset_id] = pos
-                log_tx(user, {"kind": "invest_buy", "asset": asset_id, "qty": buy_qty, "price": price})
-                _persist(user)
-                flash(f"{ASSET_BY_ID[asset_id]['name']} {buy_qty}주 매수 완료", "📈")
-                st.rerun()
+            with st.spinner("주문을 처리하는 중..."):
+                cost = buy_qty * price
+                if affordable == 0:
+                    st.error("모의투자 잔고가 부족합니다. (실제 자금과는 별개예요)")
+                elif buy_qty > affordable:
+                    st.error(f"잔고가 부족해요 — 최대 {affordable}주까지 살 수 있어요.")
+                else:
+                    user["mock_cash"] -= cost
+                    pos = user["portfolio"].get(asset_id, {"qty": 0, "avg_price": price})
+                    total_qty = pos["qty"] + buy_qty
+                    pos["avg_price"] = (pos["avg_price"] * pos["qty"] + cost) / total_qty
+                    pos["qty"] = total_qty
+                    user["portfolio"][asset_id] = pos
+                    log_tx(user, {"kind": "invest_buy", "asset": asset_id, "qty": buy_qty, "price": price})
+                    _persist(user)
+                    flash(f"{ASSET_BY_ID[asset_id]['name']} {buy_qty}주 매수 완료", "📈")
+                    st.rerun()
 
         if own_qty > 0:
             sell_qty = st.number_input(f"매도 수량 (보유 {own_qty}주)", min_value=1, value=1, step=1,
@@ -1224,10 +1229,11 @@ def render_budget_panel(user):
             st.write("")
             st.write("")
             if st.button("예산 저장", use_container_width=True, key="budget_save"):
-                set_monthly_budget(user, new_budget)
-                _persist(user)
-                flash("이번 달 예산을 저장했어요" if new_budget else "예산 설정을 해제했어요", "💳")
-                st.rerun()
+                with st.spinner("예산을 저장하는 중..."):
+                    set_monthly_budget(user, new_budget)
+                    _persist(user)
+                    flash("이번 달 예산을 저장했어요" if new_budget else "예산 설정을 해제했어요", "💳")
+                    st.rerun()
 
     if not bud["configured"]:
         return
@@ -1310,17 +1316,18 @@ def render_expense(user):
             draft = st.session_state.get("_impulse_draft")
             if draft is None:
                 if st.button("💾 기록하기", type="primary", use_container_width=True, key="exp_save"):
-                    if amount <= 0:
-                        st.error("금액을 확인해주세요.")
-                    elif amount >= IMPULSE_THRESHOLD:
-                        st.session_state["_impulse_draft"] = {
-                            "category": sel["id"], "amount": int(amount), "memo": memo}
-                        st.rerun()
-                    else:
-                        add_expense(user, sel["id"], int(amount), memo)
-                        _persist(user)
-                        flash(f"{sel['name']} {format_korean_money(amount)} 기록 완료 · 잔액 {format_korean_money(user['real_cash'])}", "🧾")
-                        st.rerun()
+                    with st.spinner("지출을 기록하는 중..."):
+                        if amount <= 0:
+                            st.error("금액을 확인해주세요.")
+                        elif amount >= IMPULSE_THRESHOLD:
+                            st.session_state["_impulse_draft"] = {
+                                "category": sel["id"], "amount": int(amount), "memo": memo}
+                            st.rerun()
+                        else:
+                            add_expense(user, sel["id"], int(amount), memo)
+                            _persist(user)
+                            flash(f"{sel['name']} {format_korean_money(amount)} 기록 완료 · 잔액 {format_korean_money(user['real_cash'])}", "🧾")
+                            st.rerun()
             else:
                 st.warning(f"⏸️ **{format_korean_money(draft['amount'])}**은 {IMPULSE_THRESHOLD:,}원 이상 지출이에요 — "
                            "충동구매인지 24시간 쿨다운을 걸어볼까요?")
@@ -1389,13 +1396,14 @@ def render_expense(user):
             with c2:
                 in_memo = st.text_input("메모", placeholder="예: 7월 월급", key="income_memo")
             if st.button("💵 수입 추가하기", type="primary", use_container_width=True, key="income_save"):
-                if in_amount <= 0:
-                    st.error("금액을 확인해주세요.")
-                else:
-                    add_income(user, ic, int(in_amount), in_memo)
-                    _persist(user)
-                    flash(f"수입 {format_korean_money(in_amount)} 추가 · 잔액 {format_korean_money(user['real_cash'])}", "💵")
-                    st.rerun()
+                with st.spinner("수입을 기록하는 중..."):
+                    if in_amount <= 0:
+                        st.error("금액을 확인해주세요.")
+                    else:
+                        add_income(user, ic, int(in_amount), in_memo)
+                        _persist(user)
+                        flash(f"수입 {format_korean_money(in_amount)} 추가 · 잔액 {format_korean_money(user['real_cash'])}", "💵")
+                        st.rerun()
 
     st.divider()
     # ── 💳 이번 달 예산 (기록이 없어도 바로 설정할 수 있게 먼저 보여준다) ──
@@ -1616,15 +1624,16 @@ def render_goals(user):
                                            value=int(preset["months"]))
         submitted = st.form_submit_button("목표 설정", type="primary")
         if submitted:
-            if not name.strip():
-                st.error("목표 이름을 입력해주세요.")
-            elif target <= 0:
-                st.error("목표 금액을 확인해주세요.")
-            else:
-                set_goal(user, name.strip(), int(target), int(goal_months))
-                _persist(user)
-                flash("목표가 설정되었어요! 예/적금 탭에서 저축을 시작해보세요 🚀", "🎯")
-                st.rerun()
+            with st.spinner("목표를 저장하는 중..."):
+                if not name.strip():
+                    st.error("목표 이름을 입력해주세요.")
+                elif target <= 0:
+                    st.error("목표 금액을 확인해주세요.")
+                else:
+                    set_goal(user, name.strip(), int(target), int(goal_months))
+                    _persist(user)
+                    flash("목표가 설정되었어요! 예/적금 탭에서 저축을 시작해보세요 🚀", "🎯")
+                    st.rerun()
 
 
 # ── 예/적금 (이름·기간·목표금액을 자유 입력해 나만의 상품 생성) ─────────────────
@@ -2490,22 +2499,23 @@ def render_signup_gate():
                            "처음 시작하는 게 아니라면 아래 초기 자금 입력은 필요 없어요.")
             submitted = st.form_submit_button("시작하기", type="primary", use_container_width=True)
             if submitted:
-                if not name.strip():
-                    st.error("이름을 입력해주세요.")
-                elif not (pin.isdigit() and len(pin) == 4):
-                    st.error("PIN은 숫자 4자리로 입력해주세요.")
-                else:
-                    uid = _make_uid(name, int(birth_year))
-                    ok, err, pin_mode = verify_pin(uid, pin)
-                    if not ok:
-                        st.error(err)
+                with st.spinner("기록을 불러오는 중..."):
+                    if not name.strip():
+                        st.error("이름을 입력해주세요.")
+                    elif not (pin.isdigit() and len(pin) == 4):
+                        st.error("PIN은 숫자 4자리로 입력해주세요.")
                     else:
-                        st.session_state.profile = {"name": name.strip(), "birth_year": int(birth_year), "uid": uid}
-                        st.session_state["_pending_initial_cash"] = int(initial_cash)
-                        st.session_state["_pending_initial_savings"] = int(initial_savings)
-                        st.session_state["_pending_pin"] = pin
-                        st.session_state["_pending_pin_mode"] = pin_mode
-                        st.rerun()
+                        uid = _make_uid(name, int(birth_year))
+                        ok, err, pin_mode = verify_pin(uid, pin)
+                        if not ok:
+                            st.error(err)
+                        else:
+                            st.session_state.profile = {"name": name.strip(), "birth_year": int(birth_year), "uid": uid}
+                            st.session_state["_pending_initial_cash"] = int(initial_cash)
+                            st.session_state["_pending_initial_savings"] = int(initial_savings)
+                            st.session_state["_pending_pin"] = pin
+                            st.session_state["_pending_pin_mode"] = pin_mode
+                            st.rerun()
 
 
 # ── 메인 ──────────────────────────────────────────────────────────────────
